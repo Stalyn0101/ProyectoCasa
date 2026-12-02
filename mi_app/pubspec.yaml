@@ -1,0 +1,25 @@
+name: mi_app
+description: Login con el logo de la ESPOCH como fondo.
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.0.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.6
+  http: ^1.6.0
+
+dev_dependencies:
+
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.0
+flutter:
+  uses-material-design: true
+
+  assets:
+    - assets/images/images.jpg
+    - assets/images/sello_espcoh.jpg
