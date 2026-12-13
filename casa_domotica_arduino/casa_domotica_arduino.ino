@@ -14,6 +14,15 @@ const char* MQTT_USER = "casa_domotica";
 const char* MQTT_PASS = "123456";
 const char* CLIENT_ID = "esp32-casa";
 
+// Sensor PIR
+const int PIR_PIN = 32;
+
+// Tiempo que las luces siguen encendidas después del último movimiento
+const unsigned long TIEMPO_ENCENDIDO_MS = 10000;
+
+// Tiempo entre un paso y el siguiente de la secuencia
+const unsigned long INTERVALO_SECUENCIA_MS = 1000;
+
 // true = valida el certificado (recomendado). false = solo para pruebas rápidas.
 const bool VERIFICAR_CERTIFICADO = true;
 
@@ -61,20 +70,41 @@ struct Zona {
 };
 
 const Zona ZONAS[NUM_LUCES] = {
-  {"Luz sala 1",       1, {13}},                         // 1
-  {"Luz sala 2",       1, {14}},                         // 2
-  {"Luz cocina",       1, {16}},                         // 3
-  {"Luz comedor",      1, {17}},                         // 4
-  {"Luz dormitorio 1", 1, {25}},                         // 5
-  {"Luz dormitorio 2", 1, {26}},                         // 6
-  {"Luz pasillo",      1, {27}},                         // 7
-  {"Luz jardin",       2, {4, 5}},                       // 8
-  {"Luz entrada",      2, {15, 2}},                      // 9
-  {"Luz patio",        7, {15, 2, 4, 18, 19, 21, 22}}    // 10
+  {"Luz sala 1",       1, {13}},                              // 1
+  {"Luz sala 2",       1, {14}},                              // 2
+  {"Luz cocina",       1, {16}},                              // 3
+  {"Luz comedor",      1, {17}},                              // 4
+  {"Luz dormitorio 1", 1, {25}},                              // 5
+  {"Luz dormitorio 2", 1, {26}},                              // 6
+  {"Luz pasillo",      1, {27}},                              // 7
+  {"Luz jardin",       2, {4, 5}},                            // 8
+  {"Luz entrada",      2, {15, 2}},                           // 9
+  {"Luz patio",        8, {15, 2, 4, 5, 18, 19, 21, 22}}      // 10
+};
+
+// ------------------------------------------------------------
+// SECUENCIA del PIR: cada paso enciende los pines indicados.
+// Orden: entrada -> jardin -> luego los LED del patio uno por uno.
+// Para cambiar el orden o agregar luces, edita esta lista.
+// ------------------------------------------------------------
+struct Paso {
+  uint8_t cantidad;
+  uint8_t pines[4];
+};
+
+const int NUM_PASOS = 6;
+const Paso PASOS[NUM_PASOS] = {
+  {2, {15, 2}},   // entrada
+  {2, {4, 5}},    // jardin
+  {1, {18}},      // patio 1
+  {1, {19}},      // patio 2
+  {1, {21}},      // patio 3
+  {1, {22}}       // patio 4
 };
 // ===================================================
 
 const char* TOPIC_DISPONIBLE = "casa/esp32/estado";
+const char* TOPIC_PIR        = "casa/sensores/pir/estado";
 
 WiFiClientSecure wifiClient;
 PubSubClient mqtt(wifiClient);
@@ -82,6 +112,15 @@ PubSubClient mqtt(wifiClient);
 bool estadoPin[40];                 // estado real de cada pin (por número de GPIO)
 bool ultimoPublicado[NUM_LUCES];
 bool yaPublicado[NUM_LUCES];
+
+int estadoPirAnterior = LOW;
+bool apagadoPendiente = false;      // true = el PIR encendió y falta apagar
+unsigned long tUltimoMovimiento = 0;
+
+// Secuencia de encendido
+bool secuenciaActiva = false;
+int pasoActual = 0;
+unsigned long tUltimoPaso = 0;
 
 unsigned long ultimoIntentoMqtt = 0;
 unsigned long ultimoIntentoWifi = 0;
@@ -107,6 +146,22 @@ void aplicarZona(int z, bool encender) {
   for (int i = 0; i < ZONAS[z].cantidad; i++) {
     ponerPin(ZONAS[z].pines[i], encender);
   }
+}
+
+void aplicarTodasLuces(bool encender) {
+  for (int z = 0; z < NUM_LUCES; z++) {
+    aplicarZona(z, encender);
+  }
+}
+
+// true si todos los pines de la secuencia ya estan encendidos
+bool secuenciaCompleta() {
+  for (int p = 0; p < NUM_PASOS; p++) {
+    for (int i = 0; i < PASOS[p].cantidad; i++) {
+      if (!estadoPin[PASOS[p].pines[i]]) return false;
+    }
+  }
+  return true;
 }
 
 // Enciende solo las zonas de la lista ("1,2,3,9" o "0" = ninguna) y apaga el resto
@@ -158,6 +213,71 @@ void publicarTodos() {
   for (int z = 0; z < NUM_LUCES; z++) publicarEstado(z, true);
 }
 
+// ---------- Secuencia de encendido (no bloquea) ----------
+void iniciarSecuencia() {
+  secuenciaActiva = true;
+  pasoActual = 0;
+  tUltimoPaso = millis() - INTERVALO_SECUENCIA_MS;   // el primer paso es inmediato
+}
+
+void avanzarSecuencia() {
+  if (!secuenciaActiva) return;
+  unsigned long ahora = millis();
+  if (ahora - tUltimoPaso < INTERVALO_SECUENCIA_MS) return;
+
+  tUltimoPaso = ahora;
+  for (int i = 0; i < PASOS[pasoActual].cantidad; i++) {
+    ponerPin(PASOS[pasoActual].pines[i], true);
+  }
+  publicarCambios();
+  Serial.printf("[SECUENCIA] Paso %d de %d\n", pasoActual + 1, NUM_PASOS);
+
+  pasoActual++;
+  if (pasoActual >= NUM_PASOS) {
+    secuenciaActiva = false;
+  }
+}
+
+// ---------- Sensor PIR: enciende en secuencia y apaga tras el tiempo configurado ----------
+void revisarPir() {
+  int lectura = digitalRead(PIR_PIN);
+  unsigned long ahora = millis();
+
+  if (lectura == HIGH) {
+    // Mientras haya movimiento, la cuenta de apagado se reinicia
+    tUltimoMovimiento = ahora;
+
+    if (estadoPirAnterior == LOW) {
+      Serial.println("[PIR] Movimiento detectado");
+      if (!secuenciaActiva && !secuenciaCompleta()) {
+        iniciarSecuencia();
+      }
+      apagadoPendiente = true;
+      if (mqtt.connected()) {
+        mqtt.publish(TOPIC_PIR, "MOVIMIENTO", true);
+      }
+    }
+  } else {
+    if (estadoPirAnterior == HIGH) {
+      Serial.println("[PIR] Sin movimiento");
+      if (mqtt.connected()) {
+        mqtt.publish(TOPIC_PIR, "SIN_MOVIMIENTO", true);
+      }
+    }
+
+    // Sin movimiento: cuando pasa el tiempo configurado, apaga todo
+    if (apagadoPendiente && (ahora - tUltimoMovimiento >= TIEMPO_ENCENDIDO_MS)) {
+      apagadoPendiente = false;
+      secuenciaActiva = false;
+      Serial.println("[PIR] Tiempo sin movimiento cumplido -> Apagando todas las luces");
+      aplicarTodasLuces(false);
+      publicarCambios();
+    }
+  }
+
+  estadoPirAnterior = lectura;
+}
+
 // ---------- Órdenes que llegan por MQTT ----------
 // casa/luces/N/set (ON/OFF), casa/luces/todas/set (ON/OFF), casa/luces/escena/set ("1,2,9" o "0")
 void alRecibir(char* topic, byte* payload, unsigned int length) {
@@ -176,6 +296,8 @@ void alRecibir(char* topic, byte* payload, unsigned int length) {
   String id = t.substring(prefijo.length(), t.length() - sufijo.length());
 
   if (id == "escena") {
+    apagadoPendiente = false;   // la orden de la app manda sobre el temporizador
+    secuenciaActiva = false;    // y cancela la secuencia
     aplicarEscena(mensaje);
     publicarCambios();
     return;
@@ -185,8 +307,11 @@ void alRecibir(char* topic, byte* payload, unsigned int length) {
   bool apagar   = (mensaje == "OFF" || mensaje == "0");
   if (!encender && !apagar) return;
 
+  apagadoPendiente = false;     // la orden de la app manda sobre el temporizador
+  secuenciaActiva = false;      // y cancela la secuencia
+
   if (id == "todas") {
-    for (int z = 0; z < NUM_LUCES; z++) aplicarZona(z, encender);
+    aplicarTodasLuces(encender);
   } else {
     int numero = id.toInt();
     if (numero < 1 || numero > NUM_LUCES) return;
@@ -280,6 +405,9 @@ void setup() {
   Serial.begin(115200);
   delay(500);
 
+  pinMode(PIR_PIN, INPUT);
+  estadoPirAnterior = digitalRead(PIR_PIN);
+
   for (int i = 0; i < 40; i++) estadoPin[i] = false;
   for (int z = 0; z < NUM_LUCES; z++) {
     yaPublicado[z] = false;
@@ -311,33 +439,34 @@ void setup() {
 
 void loop() {
   mantenerWifi();
-  if (WiFi.status() != WL_CONNECTED) return;
 
-  if (!mqtt.connected()) {
-    // Reintenta cada 5 s sin bloquear el resto del programa
-    if (millis() - ultimoIntentoMqtt > 5000) {
-      ultimoIntentoMqtt = millis();
-      conectarMqtt();
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!mqtt.connected()) {
+      if (millis() - ultimoIntentoMqtt > 5000) {
+        ultimoIntentoMqtt = millis();
+        conectarMqtt();
+      }
+    } else {
+      mqtt.loop();
+
+      if (reportarPendiente && (long)(millis() - tReportarEstados) >= 0) {
+        reportarPendiente = false;
+        publicarTodos();
+      }
+
+      if (millis() - ultimoLatido > 10000) {
+        ultimoLatido = millis();
+        mqtt.publish(TOPIC_DISPONIBLE, "online", true);
+      }
+
+      if (millis() - ultimoResync > 60000) {
+        ultimoResync = millis();
+        publicarTodos();
+      }
     }
-    return;
   }
 
-  mqtt.loop();
-
-  if (reportarPendiente && (long)(millis() - tReportarEstados) >= 0) {
-    reportarPendiente = false;
-    publicarTodos();
-  }
-
-  // Latido: cada 10 s repite "online" para que la app sepa que sigue vivo
-  if (millis() - ultimoLatido > 10000) {
-    ultimoLatido = millis();
-    mqtt.publish(TOPIC_DISPONIBLE, "online", true);
-  }
-
-  // Cada 60 s repite el estado de las luces, por si a la app se le perdió algún mensaje
-  if (millis() - ultimoResync > 60000) {
-    ultimoResync = millis();
-    publicarTodos();
-  }
+  // Revisa el PIR y avanza la secuencia sin bloquear el ciclo MQTT
+  revisarPir();
+  avanzarSecuencia();
 }
